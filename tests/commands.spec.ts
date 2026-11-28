@@ -15,6 +15,10 @@ const send = (commands: Commands, message: OutboundMessage) => sources.send(mess
 const deployment = testDeployment({ github: { ...testDeployment().github, cli: '/path/agent-gh' } })
 const REPOSITORY = deployment.repository
 const reply = { id: 'stable-operation', channel: githubChannel(8), text: 'Done', kind: 'reply' as const }
+it('extracts HTTP status codes from glab diagnostics without echoing subprocess arguments', () => {
+  const error = commandError({ stderr: 'POST https://git.example.test/api/v4/projects/101/merge_requests/12/notes: 403 Forbidden', code: 1 }, 'glab')
+  expect(error).toMatchObject({ code: 403, exitCode: 1 })
+})
 describe('account-isolated operations', () => {
   it('uses the agent account\'s GitHub CLI and preserves literal shell metacharacters in argv', async () => {
     const commands = new Commands(() => deployment, {}, new AbortController().signal); const run = vi.spyOn(commands,'run').mockResolvedValue('{}')

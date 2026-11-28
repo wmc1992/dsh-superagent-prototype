@@ -13,6 +13,9 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
+import { gitlabRepositories } from '../sources/gitlab-projects.ts'
+import { deferGitlabAcceptance, routeGitlab } from './gitlab-routing.ts'
+import { prepareGitlabWorkspace } from './gitlab-workspace.ts'
 import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -34,6 +37,7 @@ import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { mergeEndNotices } from '../sources/gitlab-merge.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -111,7 +115,7 @@ export class Runtime extends Service implements SourceHost {
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
           .catch(() => { /* sync() records its failure in health. */ })
         return () => {}
-      })
+      }, () => setup.configured() ? setup.deployment : undefined)
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
@@ -127,7 +131,11 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        repliedTo: trigger => repliedTo({ store, sources }, trigger),
+        checkScope: ticket => {
+          if (setup.deployment.gitlabRepositories && !ticket.gitlab) throw new Error('旧工单的仓库归属无法确认。请核对原工作目录与 MR 后重新派单，避免写入错误仓库。')
+        },
+        prepareWorkspace: ticket => prepareGitlabWorkspace({ context: ctx, store, outbox: this.outbox, lifetime: this.lifetime }, ticket) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -135,7 +143,14 @@ export class Runtime extends Service implements SourceHost {
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, deferAcceptance: trigger => deferGitlabAcceptance({ store, deployment: setup.deployment, outbox }, trigger),
+        prepareTicket: (ticket, outcome) => {
+          const work = store.triggers.get(ticket.origin.triggerId)?.meta.gitlabWork as Ticket['gitlab']
+          if (setup.deployment.gitlabRepositories && !work) throw new Error('Select one business project before accepting a GitLab ticket')
+          return executor.prepare(work ? { ...ticket, gitlab: { ...work,
+            validationCommand: ((store.settings().sources.gitlab?.config.validationCommands ?? []) as { workspace: string; command: string }[])
+              .find(item => item.workspace === work.workspace)?.command ?? String(store.settings().sources.gitlab?.config.validationCommand ?? '') } } : ticket, outcome)
+        }, emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -148,7 +163,9 @@ export class Runtime extends Service implements SourceHost {
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+            const notices = setup.deployment.gitlab ? mergeEndNotices(ended, request, setup.deployment.gitlab)
+              : pullEndNotices(ended, request, setup.deployment.repository)
+            for (const message of notices) outbox.send(message)
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
@@ -158,9 +175,11 @@ export class Runtime extends Service implements SourceHost {
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => this.receive(trigger) }
+
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+        get gitlab() { return runtime.context({ kind: 'gitlab', health: ['gitlab'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
@@ -191,7 +210,13 @@ export class Runtime extends Service implements SourceHost {
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
   checkSetup(): void { this.setup.check() }
-  receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+  receive(trigger: Trigger): ReceiveResult {
+    if (!this.configured() || !this.sources.scope(trigger).listened) return this.passes.receive(trigger)
+    const result = routeGitlab({ store: this.store, deployment: this.deployment, outbox: this.outbox,
+      receive: item => this.passes.receive(item), reevaluate: id => this.engine.reevaluate(id) }, trigger)
+    this.passes.request()
+    return result
+  }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
@@ -204,6 +229,29 @@ export class Runtime extends Service implements SourceHost {
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
+    }
+    if (this.deployment.gitlabRepositories) {
+      const history = this.store.keys(KV.settings.version).flatMap(key => this.store.get(key) ?? []).sort((a, b) => b.savedAt.localeCompare(a.savedAt))
+      for (const ticket of this.store.tickets.list()) {
+        if (ticket.gitlab || ticket.follows?.some(follow => follow.thread.startsWith('github:'))) continue
+        const projects = [...new Set((ticket.follows ?? []).flatMap(follow => /^gitlab:([1-9]\d*):mr:/.exec(follow.thread)?.[1] ?? []))]
+        const previous = history.find(version => version.savedAt <= ticket.createdAt)?.settings
+        const previousPath = previous?.sources.gitlab?.enabled ? String(previous.sources.gitlab.config.repository ?? '') : ''
+        const matches = gitlabRepositories(this.deployment).filter(repository => projects.length === 1
+          ? repository.projectId === Number(projects[0]) : repository.path === previousPath)
+        let repository = matches[0]
+        if (!repository && ticket.execution?.directory && projects.length <= 1) {
+          const remote = await this.commands.run('git', ['remote', 'get-url', 'origin'], ticket.execution.directory).catch(() => '')
+          repository = gitlabRepositories(this.deployment).find(item => remote.trim().replace(/\.git$/, '') === item.cloneUrl.replace(/\.git$/, ''))
+        }
+        if (repository && (projects.length <= 1)) this.store.tickets.save({ ...ticket,
+          gitlab: { legacy: true, workspace: repository.workspace, repositories: [repository] } })
+      }
+      // Retain identity records needed by active tickets, even when a repository was removed from the new-task list.
+      const retained = this.store.tickets.open().flatMap(ticket => ticket.gitlab?.repositories ?? [])
+      for (const repository of retained) if (!this.deployment.gitlabRepositories.some(item => item.projectId === repository.projectId)) {
+        this.deployment.gitlabRepositories.push(repository)
+      }
     }
     this.sessions.install()
     this.executor.install()

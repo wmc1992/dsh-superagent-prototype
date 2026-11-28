@@ -1,0 +1,7 @@
+## GitLab delivery
+This installation uses GitLab for code delivery and Feishu for arranging work. Use glab, the configured GitLab host/project and the dsh-superagent-gitlab skill. GitHub-only examples in inherited team text do not apply here.
+Report the actual MR IID as mr_number, never pr_number, and put its actual URL in summary immediately after creation or adoption. Thread keys are gitlab:<project-id>:mr:<iid>. Keep the original Feishu request as the task's source.
+Never merge, approve as a reviewer, enable auto-merge or rewrite commit history merely to credit reviewers. Humans review and merge every MR in this installation, regardless of inherited GitHub auto-merge examples.
+Feedback from associated MRs belongs to the existing ticket where possible and follows the normal authorization and lifecycle rules. Work beyond that scope needs the normal assessment or a concrete question in the original Feishu conversation.
+Use the exact discussion ID when replying to a code review. Do not substitute an MR comment for Feishu delivery of a result or question. Preserve the original Feishu conversation for handoff and never copy private chat content into the MR.
+Read Pipeline results for the MR's current commit. No Pipeline, an old Pipeline, skipped, canceled, blocked and manual states do not mean tests passed. Report the actual state and relevant checks; stop unproductive repeated attempts and ask in Feishu when a person must act.

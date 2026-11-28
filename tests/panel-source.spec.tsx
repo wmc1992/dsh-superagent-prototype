@@ -7,6 +7,32 @@ import { usePanel, mount, remount, settle, all, find, tab, click, type, text, fi
 import { server, problemOf, droppedReply } from './fixtures/panel-server.ts'
 
 usePanel()
+it('renders and saves the GitLab host, nested project and dedicated CLI without GitHub setup', async () => {
+  server.settings.sources.github!.enabled = false
+  server.settings.sources.gitlab = { enabled: true, config: { host: 'https://git.company.test', repository: 'group/sub/project', cli: '/agent/glab' } }
+  await mount()
+  await click(tab(zh['tab.settings']))
+  const card = all('.dt-card').find(item => item.querySelector('.dt-row-title')?.firstChild?.textContent === 'GitLab')!
+  expect(card).toBeDefined()
+  expect(field<HTMLInputElement>('GitLab 地址').value).toBe('https://git.company.test')
+  expect(field<HTMLInputElement>('项目路径').value).toBe('group/sub/project')
+  expect(card.textContent).not.toContain('接收仓库里的新 Issue')
+  await type(field<HTMLInputElement>('项目路径'), 'group/sub/new-project')
+  await act(async () => { card.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.requests.find(item => item.path === 'settings/source:gitlab')).toMatchObject({ method: 'PUT', body: {
+    value: { enabled: true, config: { host: 'https://git.company.test', repository: 'group/sub/new-project', cli: '/agent/glab' } },
+  } })
+})
+
+it('routes a GitLab setup failure to the GitLab settings card with localized remediation', async () => {
+  server.settings.sources.gitlab = { enabled: true, config: { host: 'https://git.company.test', repository: 'group/project', cli: '/agent/glab' } }
+  server.setup = { ...server.setup, problem: problemOf('gitlabCliFailed'), accounts: null }
+  await mount()
+  await click(find(zh.problemSetup, 'button, a, [role="button"]'))
+  expect(text()).toContain(zh['setup.gitlabCliFailed'])
+  expect(field<HTMLInputElement>('GitLab 地址').value).toBe('https://git.company.test')
+})
+
 it('shows each Source\'s state on the Source status and opens its settings from a setup problem', async () => {
   await mount()
   await click(zh['tab.source'])
@@ -149,7 +175,7 @@ it('points a setup problem at the settings that fix it', async () => {
   await click(zh['tab.overview'])
   await click(find(zh.problemSetup, 'button, a, [role="button"]'))
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.deployment'])
-  expect(text()).toContain('部署检查未通过：git 没有读取 dsh-superagent 为 github.com 写的凭据配置')
+  expect(text()).toContain('部署检查未通过：git 没有读取 dsh-superagent 为代码仓库写的凭据配置')
 })
 
 it('shows a failed Feishu bot check as a problem of the Feishu Source only, with a check after a fix outside dsh-superagent', async () => {

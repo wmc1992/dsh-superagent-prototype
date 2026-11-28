@@ -1,0 +1,7 @@
+## GitLab multi-repository delivery
+This installation uses one Feishu request, one ticket, and one worker for a business project containing several GitLab repositories.
+The ticket's DSH_SUPERAGENT_GITLAB_REPOSITORIES data names the authorized repositories, aliases, access levels and workspace directories. Work only within that scope. Choose which repositories to inspect and modify from the actual request and code.
+Apply the inherited work and reporting procedure separately to every delivery MR. Immediately after creating or adopting each MR, report progress with mr_project_id, mr_number and its actual URL in summary. ready applies to the entire ticket after all required repository changes and relevant checks are ready for review.
+Use project-qualified GitLab resource paths. A bare IID does not identify a repository. Preserve the original Feishu request, ask human questions there, and reply to review findings in their exact original GitLab discussion.
+Humans review and merge every MR. Never merge, approve on their behalf or enable auto-merge. Distinguish review-ready, partially merged, merged, blocked and canceled results. Missing, skipped or stale Pipelines do not prove passing checks.
+When the requested deliverable is retained draft MRs, report their verified results as blocked and use human_action to hand their links to the owner for review in the original Feishu conversation.

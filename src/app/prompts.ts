@@ -9,6 +9,7 @@ import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV } from '../kv.ts'
+import { gitlabMultiSkill, promptFile } from './skill-files.ts'
 
 /** Prompt sections the team writes; the built-in parts follow dsh-superagent's text until the team overrides them. */
 export const TEAM_SECTIONS = ['communication', 'scope', 'delivery'] as const
@@ -23,7 +24,7 @@ const SkillNameSchema = z.string().regex(SKILL_NAME).refine(name => !(Object.key
 /** The built-in parts a team may override, by key: both roles' parts, the Source skills, and the generated parts' templates. */
 const PART_KEYS = ['runtime/shared', 'runtime/orchestrator', 'runtime/worker', 'runtime/subscriptions', 'runtime/replies',
   'runtime/dispatch', 'runtime/work', 'runtime/admission', 'runtime/handoff/orchestrator', 'runtime/handoff/worker', 'runtime/environment',
-  'runtime/policy', 'runtime/policy/none', 'skill/feishu', 'skill/github'] as const
+  'runtime/policy', 'runtime/policy/none', 'runtime/gitlab', 'skill/feishu', 'skill/github', 'skill/gitlab'] as const
 export type PartKey = typeof PART_KEYS[number]
 /** A team's text for a built-in part, and `base`, the key of the built-in text it was edited from. */
 const OverrideSchema = z.object({ text: z.string(),
@@ -67,6 +68,8 @@ export const builtInParts = (): Readonly<Record<PartKey, BuiltInPart>> => parts 
     placeholders: ['{version}', '{mode}'] },
   'skill/feishu': { roles: BOTH, text: `${sourceSkills.feishu}\n\n## CLI usage\n${cliNotes}` },
   'skill/github': { roles: BOTH, text: `${sourceSkills.github}\n\n## CLI usage\n${cliNotes}` },
+  'skill/gitlab': { roles: BOTH, text: sourceSkills.gitlab },
+  'runtime/gitlab': { roles: BOTH, text: promptFile('gitlab') },
 }
 /** The key of a built-in text, which an override's `base` records. */
 export const builtInBase = (text: string): string => key('prompt-built-in', text)
@@ -100,25 +103,32 @@ export function policySection(settings: Settings, config: PromptConfig = default
  * and, last, the main Session's generated Policy section, which nothing follows, and whose change leaves the rest unchanged.
  */
 export function promptParts(config: PromptConfig, role: Role, environment?: string, policy?: { key: string; text: string }) {
+  const multi = /^- DSH_SUPERAGENT_GITLAB_REPOSITORIES = /m.test(environment ?? '')
+  const gitlab = /^- DSH_SUPERAGENT_GITLAB_HOST = "[^"]/m.test(environment ?? '')
   // A built-in part names the key its text is overridden by, which for the handoff names the role.
   const fixed = (name: string, part = name) => ({ name, kind: 'fixed' as const, key: part, text: builtIn(config, part as PartKey) })
   const team = (name: TeamSection) => ({ name, kind: 'team' as const, heading: `## ${TEAM_HEADINGS[name]}`,
-    text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${config[name]}` : '' })
+    text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${gitlab && name === 'delivery' && config.delivery === teamDefaults.delivery ? promptFile(multi ? 'team/gitlab-multi-delivery' : 'team/gitlab-delivery') : config[name]}` : '' })
   return [
     fixed('runtime/shared'), fixed(`runtime/${role}`),
     ...TEAM_SECTIONS.map(team),
     ...['subscriptions', 'replies', role === 'orchestrator' ? 'dispatch' : 'work'].map(name => fixed(`runtime/${name}`)),
     ...role === 'orchestrator' ? [fixed('runtime/admission')] : [],
     fixed('runtime/handoff', `runtime/handoff/${role}`),
+    ...gitlab ? [{ ...fixed('runtime/gitlab'), ...multi && !config.overrides?.['runtime/gitlab'] ? { text: promptFile('gitlab-multi') } : {} }] : [],
     ...environment ? [{ name: 'runtime/environment', kind: 'generated' as const, key: 'runtime/environment', text: environment }] : [],
     ...role === 'orchestrator' && policy ? [{ name: 'runtime/policy', kind: 'generated' as const, ...policy }] : [],
-  ].filter(part => part.text)
+  ].filter(part => part.text).map(part => gitlab && part.kind === 'fixed' && part.key !== 'runtime/gitlab' && !config.overrides?.[part.key] ? {
+    ...part, text: part.text.replaceAll('DSH_SUPERAGENT_GITHUB_REPOSITORY', 'DSH_SUPERAGENT_GITLAB_PROJECT')
+      .replaceAll('DSH_SUPERAGENT_GITHUB_', 'DSH_SUPERAGENT_GITLAB_').replaceAll('pr_number', 'mr_number')
+      .replaceAll('dsh-superagent-github', 'dsh-superagent-gitlab').replaceAll('GitHub', 'GitLab').replace(/\bgh\b/g, 'glab').replace(/\bPRs\b/g, 'MRs').replace(/\bPR\b/g, 'MR'),
+  } : part)
 }
 export function composePrompt(config: PromptConfig, role: Role, environment?: string, policy?: { key: string; text: string }): string {
   return promptParts(config, role, environment, policy).map(part => part.text).join('\n\n')
 }
 export function composeSkill(config: PromptConfig, name: string): string {
-  return name === 'feishu' || name === 'github' ? builtIn(config, `skill/${name}`) : config.skills[name] ?? ''
+  return name === 'feishu' || name === 'github' || name === 'gitlab' ? builtIn(config, `skill/${name}`) : config.skills[name] ?? ''
 }
 
 /** An override whose built-in text changed since its `base`, with that text when kept, or whose part this version no longer has. */
@@ -143,8 +153,10 @@ export class Prompts {
     return composePrompt(config, role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
   }
   /** Returns skills to register in every Session: built-in Source skills (`feishu` only when a Feishu bot is configured) followed by team skills. */
-  skills(config: PromptConfig): [string, string][] {
-    return [...this.feishu() ? ['feishu'] : [], 'github', ...Object.keys(config.skills)].map(name => [name, composeSkill(config, name)])
+  skills(config: PromptConfig, crossRepository?: boolean): [string, string][] {
+    const platform = this.environment()?.some(variable => variable.key === 'DSH_SUPERAGENT_GITLAB_HOST' && variable.value) ? 'gitlab' : 'github'
+    const multi = crossRepository ?? this.environment()?.some(variable => variable.key === 'DSH_SUPERAGENT_GITLAB_REPOSITORIES')
+    return [...this.feishu() ? ['feishu'] : [], platform, ...Object.keys(config.skills)].map(name => [name, name === 'gitlab' && multi && !config.overrides?.['skill/gitlab'] ? gitlabMultiSkill : composeSkill(config, name)])
   }
   current(): PromptVersion {
     const revision = this.versions.revision()
