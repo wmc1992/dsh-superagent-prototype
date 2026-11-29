@@ -94,6 +94,16 @@ export class Tickets extends EnginePart {
    */
   followsDone(ticket: Ticket): Follow['closed'] {
     const follows = ticket.follows ?? []
+    if (ticket.gitlab && !ticket.gitlab.legacy) {
+      if (!ticket.gitlab.readyHeads) return undefined
+      const required = Object.entries(ticket.gitlab.plan ?? {}).filter(([, item]) => item.action === 'modify')
+      const counted = required.map(([project]) => {
+        const delivery = ticket.gitlab!.delivery?.[project]
+        return delivery && follows.find(item => item.thread === `gitlab:${project}:mr:${delivery.iid}`)
+      })
+      if (!counted.length || counted.some(item => item?.closed?.outcome !== 'merged')) return undefined
+      return counted.map(item => item!.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+    }
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
     if (!counted.length || counted.some(item => !item.closed)) return undefined

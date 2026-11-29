@@ -12,6 +12,8 @@ export interface EngineOptions {
   assessor: Assessor
   executor: Executor
   outbox: Outbox
+  /** Check application prerequisites only after an accept passes policy. A reason defers it without creating a ticket. */
+  deferAcceptance?: (trigger: Trigger) => string | undefined
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string
   emit?: (event: DomainEvent) => void

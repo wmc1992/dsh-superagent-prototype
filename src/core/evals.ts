@@ -304,6 +304,10 @@ export class Evals extends EnginePart {
   }
   /** Record an accept with the Mandate the Eval gives, and have Tickets create its ticket. */
   private accept(thread: Thread, evaluation: Evaluation, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Decision {
+    const primary = this.repo.triggers.get(evaluation.primary ?? evaluation.triggerIds.at(-1)!)!
+    const deferred = this.options.deferAcceptance?.(primary)
+    if (deferred) return this.finish(thread, evaluation, { kind: 'ignore', reason: reasonOf(deferred),
+      ...outcome.audit ? { audit: outcome.audit } : {} })
     const at = this.now()
     const basis = { ...evaluation.basis, ...(outcome.rules ? { rules: outcome.rules } : {}) }
     const { strength, policyVersion, actor } = evaluation

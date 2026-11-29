@@ -1,9 +1,10 @@
+import type { GitlabRepository } from '../core/model.ts'
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
-import type { Deployment } from '../deployment.ts'
+import { githubAccount, type Deployment } from '../deployment.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -26,7 +27,8 @@ export function commandError(error: unknown, program = 'command'): Error {
     const code = parsed?.error?.code
     if (parsed?.error?.message) return new CliError(`${parsed.error.message}${code ? ` (${code})` : ''}`, code, exitCode)
     // `gh` exits non-zero on HTTP errors (such as `gh: Not Found (HTTP 404)`) and on `gh: HTTP 304`, which ETag polling relies on.
-    if (stderr) return new CliError(stderr.slice(0, 2000), Number(/\bHTTP (\d{3})\b/.exec(stderr)?.[1]) || undefined, exitCode)
+    const http = /\bHTTP (\d{3})\b|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD) https?:\/\/\S+: (\d{3})\b/.exec(stderr)
+    if (stderr) return new CliError(stderr.slice(0, 2000), Number(http?.[1] ?? http?.[2]) || undefined, exitCode)
   }
   return new CliError(`${basename(program)} ${ended(error)}`, undefined, exitCode)
 }
@@ -61,10 +63,17 @@ export class Commands {
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
    * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
+  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal, private readonly projectScoped = false) {}
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
-  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
+  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.projectScoped) : this }
+  forGitlabProject(repository: GitlabRepository): Commands {
+    const deployment = this.deployment
+    if (!deployment.gitlabRepositories && deployment.gitlab?.projectId === repository.projectId && deployment.gitlab.host === repository.host) return this
+    if (!deployment.gitlab || repository.host !== deployment.gitlab.host) throw new Error('GitLab host is outside this installation')
+    return new Commands(() => ({ ...deployment, repository: repository.path,
+      gitlab: { ...deployment.gitlab!, ...repository } }), this.environment, this.signal, true)
+  }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
@@ -73,7 +82,7 @@ export class Commands {
     } catch (error) { throw commandError(error, program) }
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
-  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }
+  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(githubAccount(this.deployment).cli, args)) as T }
   /**
    * Calls the GitHub API on a path within the configured repository, validating JSON output when a schema is provided
    * or returning raw CLI output (such as raw files or `--include` headers) when omitted.
@@ -82,7 +91,7 @@ export class Commands {
   async api<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
   async api(path: string, ...flags: string[]): Promise<string>
   async api<T>(schema: z.ZodType<T> | string, ...rest: string[]): Promise<T | string> {
-    if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
+    if (typeof schema === 'string') return this.run(githubAccount(this.deployment).cli, ['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }
@@ -95,6 +104,32 @@ export class Commands {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
     if (outside) throw new Error('GitHub calls are restricted to the configured repository')
     return path ? `repos/${this.repository}/${path}` : `repos/${this.repository}`
+  }
+  /** Calls only this deployment's GitLab project; never follows an API path to another host or project. */
+  async gitlab<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T> {
+    return schema.parse(JSON.parse(await this.gitlabRaw(path, ...flags)))
+  }
+  /** Reads raw GitLab data, such as a repository file or job trace. Flags cannot override the pinned API host. */
+  async gitlabRaw(path: string, ...flags: string[]): Promise<string> {
+    const account = this.deployment.gitlab
+    if (!account) throw new Error('This installation has no GitLab account')
+    if (!this.projectScoped && new Set(this.deployment.gitlabRepositories?.map(item => item.projectId)).size > 1) throw new Error('Use an explicit GitLab project context')
+    const decoded = decodeURIComponent(path.split('?')[0]!)
+    if (/^\/|^[a-z]+:|(^|\/)\.\.?(\/|$)|[\\\r\n]/i.test(decoded) || flags.some(flag => /^--(hostname|host)(=|$)/.test(flag))) {
+      throw new Error('GitLab calls are restricted to the configured project and host')
+    }
+    return this.run(account.cli, ['api', '--hostname', new URL(account.host).host, `projects/${account.projectId}${path ? `/${path}` : ''}`, ...flags])
+  }
+  /** Fetches GitLab list pages explicitly; glab's concatenated --paginate output is not a JSON array of pages. */
+  async gitlabPages<T>(schema: z.ZodType<T>, path: string): Promise<T[]> {
+    const base = path.replace(/([?&])(per_page|page)=[^&]*&?/g, '$1').replace(/[?&]$/, '')
+    const items: T[] = []
+    for (let page = 1; page <= 1000; page++) {
+      const entries = await this.gitlab(z.array(schema), `${base}${base.includes('?') ? '&' : '?'}per_page=100&page=${page}`)
+      items.push(...entries)
+      if (entries.length < 100) return items
+    }
+    throw new Error('GitLab pagination exceeded 1000 pages; no cursor was advanced')
   }
   /**
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.

@@ -66,6 +66,14 @@ async function answering(state: unknown = READY, always = false): Promise<string
 const status = async (profile: string, url = 'http://127.0.0.1:9') =>
   JSON.parse((await run('status', '--profile', profile, '--url', url)).stdout) as { pids: number[]; manually_stopped: boolean }
 
+it('ignores malformed UTF-8 in unrelated process arguments when checking service status', async () => {
+  program('ps', "printf '999 other unrelated-\\377-argument\\n'")
+  const result = await run('status', '--url', 'http://127.0.0.1:9')
+  expect(result.code).toBe(1)
+  expect(JSON.parse(result.stdout).pids).toEqual([])
+  expect(result.stderr).not.toContain('UnicodeDecodeError')
+})
+
 it('refuses to stop when two processes serve the profile, before it writes the stop marker', async () => {
   processes(service(sleeper()), `${sleeper()} node node /opt/dsh --profile=superagent`)
   expect(await run('stop')).toMatchObject({ code: 1, stderr: expect.stringContaining('Multiple dsh-superagent processes found') })

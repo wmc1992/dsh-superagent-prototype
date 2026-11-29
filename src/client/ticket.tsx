@@ -140,6 +140,18 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketActorLabel')} value={`${valueLabel(t, 'source', data.mandate.actor.source)} · ${actor}`} />
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
+    {data.gitlab && <Details icon="pull" title={`${t('gitlabWorkspace')} · ${data.gitlab.workspace}`} open>
+      <ul className="dt-list">{data.gitlab.repositories.map(repository => {
+        const delivery = data.gitlab!.delivery?.[repository.projectId]
+        return <li key={repository.projectId} className="dt-row">
+          <div className="dt-row-main"><strong>{repository.alias}</strong><div>{repository.path}</div>
+            <Hint>{repository.access === 'read' ? t('gitlabReference') : data.gitlab!.plan?.[repository.projectId]?.reason}</Hint>
+          </div>
+          {delivery ? <ActionLink href={delivery.url}>{`!${delivery.iid} · ${delivery.state}`}</ActionLink> : <Hint>{t('gitlabPending')}</Hint>}
+        </li>
+      })}</ul>
+      <Hint>{data.gitlab.validation ? `${t('gitlabValidation')} · ${when(data.gitlab.validation.at, t('lang'))}` : t('gitlabNoValidation')}</Hint>
+    </Details>}
     {ended && <Hint>{ended}</Hint>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
@@ -175,7 +187,7 @@ export function TicketPage({ id }: { id: string }) {
       </Details>}
       <Details icon="message" title={t('term.channel')}>
         <ul className="dt-plain-list">{data.channels.map((item, index) => <li key={index}>
-          <ExternalLink href={item.url} icon={item.source === 'github' ? 'pull' : 'message'}>{localized(t, item.label)}</ExternalLink>
+          <ExternalLink href={item.url} icon={item.source === 'github' || item.source === 'gitlab' ? 'pull' : 'message'}>{localized(t, item.label)}</ExternalLink>
         </li>)}</ul>
       </Details>
       {data.inputs.length > undelivered.length && <Details icon="inbox" title={t('deliveredInputs',

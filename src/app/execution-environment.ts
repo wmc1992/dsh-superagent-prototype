@@ -32,6 +32,12 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
     const values = environment.values({ deployment, config, ...trigger ? { trigger } : {} })
     for (const spec of environment.variables) result.push({ key: spec.key, value: values[spec.key] ?? '', description: spec.description, owner: kind.kind })
   }
+  if (deployment.gitlabRepositories) {
+    for (const variable of result) if (['DSH_SUPERAGENT_GITLAB_PROJECT', 'DSH_SUPERAGENT_GITLAB_PROJECT_ID',
+      'DSH_SUPERAGENT_GITLAB_CLONE_URL', 'DSH_SUPERAGENT_GITLAB_DEFAULT_BRANCH'].includes(variable.key)) variable.value = ''
+    result.push({ key: 'DSH_SUPERAGENT_GITLAB_REPOSITORIES', owner: 'gitlab',
+      value: JSON.stringify(deployment.gitlabRepositories), description: { zh: '已配置的业务项目和仓库', en: 'Configured business projects and repositories; select the ticket context before GitLab operations' } })
+  }
   return result
 }
 
@@ -39,7 +45,17 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
 export function ticketEnvironment(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings; ticket: Ticket; trigger?: Trigger }) {
   const { ticket, trigger, ...rest } = input
   const values = { id: ticket.id, name: ticket.execution?.name ?? '', directory: ticket.execution?.directory ?? '' }
-  return environmentOf({ ...rest, ticket: values, ...trigger ? { trigger } : {} })
+  const repository = ticket.gitlab?.legacy ? ticket.gitlab.repositories[0] : undefined
+  const deployment = repository ? { ...rest.deployment, repository: repository.path, gitlabRepositories: undefined,
+    gitlab: { ...rest.deployment.gitlab!, ...repository } } : rest.deployment
+  const variables = environmentOf({ ...rest, deployment, ticket: values, ...trigger ? { trigger } : {} })
+  if (ticket.gitlab && !ticket.gitlab.legacy) {
+    const entry = variables.find(variable => variable.key === 'DSH_SUPERAGENT_GITLAB_REPOSITORIES')
+    const value = JSON.stringify({ ...ticket.gitlab, directory: values.directory })
+    if (entry) entry.value = value
+    else variables.push({ key: 'DSH_SUPERAGENT_GITLAB_REPOSITORIES', value, owner: 'gitlab', description: { zh: '工单跨仓范围', en: 'Ticket repository scope and workspace data' } })
+  }
+  return variables
 }
 export function environmentLines(variables: Variable[]): string {
   return variables.map(variable => `- ${variable.key} = ${JSON.stringify(variable.value)}: ${variable.description.en}.`).join('\n')

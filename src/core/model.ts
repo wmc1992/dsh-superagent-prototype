@@ -274,8 +274,26 @@ export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'sto
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
+export interface GitlabRepository {
+  host: string; projectId: number; path: string; alias: string; workspace: string
+  webUrl: string; cloneUrl: string; defaultBranch: string; access: 'write' | 'read'
+}
+export interface GitlabWork {
+  legacy?: boolean
+  workspace: string
+  repositories: GitlabRepository[]
+  prepared?: Record<string, { base: string; branch: string }>
+  delivery?: Record<string, { iid: number; url: string; sha: string; state: string }>
+  checks?: Record<string, { sha: string; command: string; summary: string; at: string }>
+  validation?: { heads: Record<string, string>; summary: string; at: string }
+  readyHeads?: Record<string, string>
+  plan?: Record<string, { action: 'modify' | 'reference' | 'no-change'; reason: string }>
+  mergeOrder?: number[]
+  validationCommand?: string
+}
 export interface Ticket {
   id: string
+  gitlab?: GitlabWork
   title: string
   decisionId: string
   mandate: Mandate
